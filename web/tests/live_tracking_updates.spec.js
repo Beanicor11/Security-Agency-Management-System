@@ -524,4 +524,109 @@ test('profile photo renders in circular map marker, sidebar card, and popup with
   expect(updatedMarkerState.popupText).toContain('Contact Number: 09998887777');
 });
 
+test('guard location history uses authoritative attendance_sessions Time In and Time Out instead of drifted live GPS pings',async({page})=>{
+  const guardUuid='11111111-1111-4111-8111-111111111111';
+  await page.clock.install({time:new Date('2026-11-09T14:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-11-09T14:00:01Z'));
+  await page.setContent(`
+    <p id="trackingStatus"></p><p id="guardCount"></p>
+    <input id="guardSearch"><button id="refreshTracking">Refresh</button><button id="fitGuards">Show all</button>
+    <div id="guardList"></div><div><div id="trackingMap"></div></div><p id="mapNotice"></p><p id="demoNotice" hidden></p>`);
+  await page.evaluate(uid=>{
+    window.SENTINEL_LIVE_TRACKING_ENABLED=true;
+    window.markers=[];window.circles=[];
+    const addTo=function(){return this;};
+    function shape(center,options){
+      return {center,options,addTo,getLatLng(){return {lat:this.center[0],lng:this.center[1]};},setLatLng(v){this.center=v;return this;},
+        setRadius(v){this.options.radius=v;return this;},setStyle(v){Object.assign(this.options,v);return this;},
+        bindPopup(c){this.popup=c;return this;},openPopup(){this.popupOpen=true;return this;}};
+    }
+    window.L={
+      map:()=>({setView(){return this;},fitBounds(){return this;}}),
+      tileLayer:()=>({addTo,on(){return this;}}),
+      layerGroup:()=>({addTo,clearLayers(){},removeLayer(){}}),
+      latLngBounds:(coords)=>({coords}),
+      divIcon:(o)=>({...o}),
+      marker:(c,o)=>{const m=shape(c,o);window.markers.push(m);return m;},
+      circleMarker:(c,o)=>{const m=shape(c,o);window.markers.push(m);return m;},
+      circle:(c,o)=>{const ci=shape(c,o);window.circles.push(ci);return ci;}
+    };
+    window.appSupabase={
+      supabaseUrl:'http://localhost:54321',
+      auth:{
+        getUser:async()=>({data:{user:{id:'viewer'}}}),
+        onAuthStateChange:()=>({data:{subscription:{unsubscribe(){}}}})
+      },
+      from:(table)=>({
+        select:()=>({
+          eq:(_col,_val)=>({
+            single:async()=>({data:{role:'admin',active:true}}),
+            order:()=>({
+              limit:async()=>{
+                if(table==='attendance_sessions'){
+                  return {data:[
+                    {
+                      id:'sess-1',user_id:uid,location_label:'MR. DIY',duty_date:'2026-11-09',
+                      clock_in_at:'2026-11-09T13:23:39Z',clock_in_latitude:10.74115,clock_in_longitude:122.96775,clock_in_location_status:'verified',
+                      clock_out_at:'2026-11-09T13:27:51Z',clock_out_latitude:10.74118,clock_out_longitude:122.96776,clock_out_location_status:'verified',
+                      status:'closed',force_attendance_requested:false
+                    },
+                    {
+                      id:'sess-2',user_id:uid,location_label:'MR. DIY',duty_date:'2026-11-08',
+                      clock_in_at:'2026-11-08T12:00:00Z',clock_in_latitude:10.74115,clock_in_longitude:122.96775,clock_in_location_status:'verified',
+                      clock_out_at:'2026-11-08T13:00:00Z',clock_out_latitude:null,clock_out_longitude:null,clock_out_location_status:null,
+                      status:'closed',force_attendance_requested:false
+                    }
+                  ]};
+                }
+                return {data:[]};
+              }
+            })
+          })
+        })
+      }),
+      rpc:(name)=>{
+        if(name==='live_guard_map_snapshot'){
+          const res=Promise.resolve({data:{
+            locations:[{
+              user_id:uid,guard_name:'Ej E. Cruz',location_label:'MR. DIY',
+              latitude:10.74115,longitude:122.96775,accuracy_meters:15,
+              captured_at:'2026-11-09T13:59:55Z',received_at:'2026-11-09T13:59:55Z',duty_end_at:'2026-11-09T20:00:00Z'
+            }],
+            server_now:'2026-11-09T14:00:01Z'
+          },error:null});
+          res.abortSignal=()=>res;
+          return res;
+        }
+        if(name==='get_guard_location_history'){
+          return Promise.resolve({data:[
+            {latitude:10.74115,longitude:122.96775,captured_at:'2026-11-09T13:23:39Z',location_label:'MR. DIY'},
+            {latitude:10.74209,longitude:122.96796,captured_at:'2026-11-09T13:27:51Z',location_label:'MR. DIY'}
+          ],error:null});
+        }
+        return Promise.resolve({data:null,error:null});
+      },
+      channel:()=>({on(){return this;},subscribe(){return this;}}),
+      removeChannel:async()=>{}
+    };
+  },guardUuid);
+  await page.addScriptTag({path:path.resolve(__dirname,'../js/live-tracking-model.js')});
+  await page.addScriptTag({path:path.resolve(__dirname,'../js/live-tracking.js')});
+  await expect(page.locator('.tracking-guard')).toHaveCount(1);
+  await page.locator('.tracking-guard').click();
+  await page.evaluate(()=>{
+    const btn=window.markers[0].popup.querySelector('.tracking-focus-guard-btn');
+    btn.click();
+  });
+  const panel=page.locator('#guardHistoryPanel');
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('10.74118, 122.96776');
+  await expect(panel).not.toContainText('10.74209, 122.96796');
+  await expect(panel).not.toContainText('0.00000, 0.00000');
+  const redMarkers=await page.evaluate(()=>window.markers.filter(m=>m.options?.fillColor==='#dc2626').length);
+  const greenMarkers=await page.evaluate(()=>window.markers.filter(m=>m.options?.fillColor==='#16a34a').length);
+  expect(redMarkers).toBe(1);
+  expect(greenMarkers).toBe(2);
+});
+
 
