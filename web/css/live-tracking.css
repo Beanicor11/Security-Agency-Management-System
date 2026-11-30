@@ -480,3 +480,12 @@
 [data-theme="dark"] .tracking-roster-live-tag{background:rgba(16,185,129,.22);color:#6ee7b7;border-color:rgba(16,185,129,.4)}
 [data-theme="dark"] .tracking-roster-sched-tag{background:#111827;color:#9ca3af;border-color:#374151}
 [data-theme="dark"] .tracking-roster-empty-notice{background:rgba(255,255,255,.02);border-color:#374151;color:#9ca3af}
+
+/* Map Layer Switcher */
+.tracking-map-layer-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.tracking-map-layer-btn{display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:8px;border:1px solid var(--brand-border,#d1d5db);background:var(--brand-surface,#ffffff);color:var(--brand-text,#374151);font-size:12px;font-weight:700;cursor:pointer;transition:all .15s ease}
+.tracking-map-layer-btn:hover{border-color:#991b1b;color:#991b1b;background:#fef2f2}
+.tracking-map-layer-btn.is-active{background:#b91c1c;border-color:#b91c1c;color:#ffffff;box-shadow:0 2px 6px rgba(185,28,28,.22)}
+[data-theme="dark"] .tracking-map-layer-btn{background:#1f2937;border-color:#374151;color:#e5e7eb}
+[data-theme="dark"] .tracking-map-layer-btn:hover{border-color:#ef4444;color:#fca5a5;background:#374151}
+[data-theme="dark"] .tracking-map-layer-btn.is-active{background:#dc2626;border-color:#dc2626;color:#ffffff}

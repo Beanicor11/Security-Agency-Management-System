@@ -1969,9 +1969,142 @@
   if (window.L) {
     map = L.map('trackingMap').setView([14.5995, 120.9842], 12);
     map.attributionControl?.setPrefix(false);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors', maxZoom: 19
-    }).on('tileerror', () => { document.getElementById('mapNotice').textContent = 'Map tiles unavailable. Please try again shortly.'; }).addTo(map);
+
+    const googleHybrid = L.tileLayer('https://{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
+      minZoom: 5,
+      maxZoom: 20,
+      subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+      detectRetina: true,
+      keepBuffer: 4,
+      attribution: '© Google Maps'
+    });
+    const googleStreets = L.tileLayer('https://{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', {
+      minZoom: 5,
+      maxZoom: 20,
+      subdomains: ['mt0', 'mt1', 'mt2', 'mt3'],
+      detectRetina: true,
+      keepBuffer: 4,
+      attribution: '© Google Maps'
+    });
+    const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      minZoom: 5,
+      maxZoom: 19,
+      detectRetina: true,
+      keepBuffer: 4,
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+    });
+
+    const baseLayers = { hybrid: googleHybrid, streets: googleStreets, osm };
+    const MAP_LAYER_STORAGE_KEY = 'sentinel_tracking_map_layer';
+    let activeBaseLayerKey = 'hybrid';
+    try {
+      const savedLayer = localStorage.getItem(MAP_LAYER_STORAGE_KEY);
+      if (savedLayer && baseLayers[savedLayer]) activeBaseLayerKey = savedLayer;
+    } catch (_) { }
+
+    const mapEl = document.getElementById('trackingMap');
+    const mapContainer = mapEl?.parentElement;
+    let layerButtons = {};
+
+    function syncLayerButtons(key) {
+      Object.entries(layerButtons).forEach(([k, btn]) => {
+        if (!btn) return;
+        const isActive = k === key;
+        btn.classList.toggle('is-active', isActive);
+        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      });
+    }
+
+    function setMapBaseLayer(layerKey, persist = true) {
+      if (!map || !baseLayers[layerKey]) return;
+      Object.values(baseLayers).forEach(lyr => {
+        if (typeof map.removeLayer === 'function' && typeof map.hasLayer === 'function') {
+          if (map.hasLayer(lyr)) map.removeLayer(lyr);
+        } else if (typeof lyr?.remove === 'function') {
+          lyr.remove();
+        }
+      });
+      if (typeof baseLayers[layerKey]?.addTo === 'function') {
+        baseLayers[layerKey].addTo(map);
+      }
+      activeBaseLayerKey = layerKey;
+      syncLayerButtons(layerKey);
+      if (persist) {
+        try { localStorage.setItem(MAP_LAYER_STORAGE_KEY, layerKey); } catch (_) { }
+      }
+    }
+
+    if (mapContainer && mapEl && !document.getElementById('trackingMapLayerBar')) {
+      const bar = document.createElement('div');
+      bar.id = 'trackingMapLayerBar';
+      bar.className = 'tracking-map-layer-bar';
+      bar.setAttribute('role', 'group');
+      bar.setAttribute('aria-label', 'Map style');
+
+      const defs = [
+        { key: 'hybrid', label: '🛰️ Satellite & Places', title: 'Satellite imagery with establishment names and landmarks' },
+        { key: 'streets', label: '🗺️ Streets', title: 'Google Streets roadmap with commercial establishments' },
+        { key: 'osm', label: 'OSM', title: 'OpenStreetMap default view' }
+      ];
+      defs.forEach(def => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tracking-map-layer-btn';
+        btn.dataset.layer = def.key;
+        btn.title = def.title;
+        btn.textContent = def.label;
+        btn.onclick = () => setMapBaseLayer(def.key, true);
+        layerButtons[def.key] = btn;
+        bar.appendChild(btn);
+      });
+      mapContainer.insertBefore(bar, mapEl);
+    }
+
+    let googleTileLoadedCount = 0;
+    let googleTileErrorCount = 0;
+    const handleGoogleTileLoad = () => { googleTileLoadedCount++; };
+    const handleGoogleTileError = () => {
+      googleTileErrorCount++;
+      if (googleTileLoadedCount === 0 && googleTileErrorCount >= 6 && activeBaseLayerKey !== 'osm') {
+        setMapBaseLayer('osm', false);
+      }
+    };
+    if (typeof googleHybrid.on === 'function') {
+      googleHybrid.on('tileload', handleGoogleTileLoad);
+      googleHybrid.on('tileerror', handleGoogleTileError);
+    }
+    if (typeof googleStreets.on === 'function') {
+      googleStreets.on('tileload', handleGoogleTileLoad);
+      googleStreets.on('tileerror', handleGoogleTileError);
+    }
+    if (typeof osm.on === 'function') {
+      osm.on('tileerror', () => {
+        if (activeBaseLayerKey === 'osm') {
+          document.getElementById('mapNotice').textContent = 'Map tiles unavailable. Please try again shortly.';
+        }
+      });
+    }
+
+    setMapBaseLayer(activeBaseLayerKey, false);
+
+    if (typeof L.control?.layers === 'function') {
+      L.control.layers({
+        '🛰️ Satellite & Places': googleHybrid,
+        '🗺️ Streets': googleStreets,
+        '🗺️ OpenStreetMap': osm
+      }, null, { position: 'topright' }).addTo(map);
+    }
+    if (typeof map.on === 'function') {
+      map.on('baselayerchange', e => {
+        let key = 'hybrid';
+        if (e.layer === googleStreets) key = 'streets';
+        else if (e.layer === osm) key = 'osm';
+        activeBaseLayerKey = key;
+        syncLayerButtons(key);
+        try { localStorage.setItem(MAP_LAYER_STORAGE_KEY, key); } catch (_) { }
+      });
+    }
+
     layer = L.layerGroup().addTo(map);
     siteLayer = L.layerGroup().addTo(map);
   } else document.getElementById('mapNotice').textContent = 'Map library unavailable. Check your internet connection.';
