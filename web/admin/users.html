@@ -1290,6 +1290,9 @@ html[data-theme="dark"] .field-inline-error {
             <label class="form-label" for="newGuardLastName">LAST NAME <span class="req-star" aria-hidden="true" title="Required">*</span> <span class="badge-field-required" hidden>Required</span></label>
             <input type="text" id="newGuardLastName" class="form-control personnel-name-input" placeholder="e.g. Santos" aria-required="true" oninput="autoCapitalizeWords(this)">
         </div>
+        <div class="col-12 mt-1">
+            <div class="field-inline-error" id="newGuardDuplicateNameError" role="alert" hidden></div>
+        </div>
         <div class="col-md-4">
             <label class="form-label" for="newGuardDob">DATE OF BIRTH</label>
             <input type="date" id="newGuardDob" class="form-control">
@@ -3705,6 +3708,11 @@ function clearCreateGuardValidationState() {
     });
     setCreateGuardInlineError("newGuardUsernameError", null, "");
     setCreateGuardInlineError("newGuardMobileNumberError", null, "");
+    const dupNameEl = document.getElementById("newGuardDuplicateNameError");
+    if (dupNameEl) {
+        dupNameEl.textContent = "";
+        dupNameEl.hidden = true;
+    }
     const errEl = document.getElementById("createGuardError");
     if (errEl) errEl.innerText = "";
 }
@@ -3720,6 +3728,65 @@ function focusInvalidCreateField(id) {
     } catch (_) {
         try { el.focus(); } catch (__) {}
     }
+}
+
+function findDuplicatePersonnelByName(firstName, middleName, lastName) {
+    const norm = v => String(v || "").trim().replace(/\s+/g, " ").toLowerCase();
+    const f = norm(firstName);
+    const m = norm(middleName);
+    const l = norm(lastName);
+    if (!f || !l) return null;
+
+    for (const acc of Object.values(personnelAccounts || {})) {
+        if (!acc || acc.removedAt || acc.removed_at) continue;
+        const accF = norm(acc.firstName ?? acc.first_name);
+        const accM = norm(acc.middleName ?? acc.middle_name);
+        const accL = norm(acc.lastName ?? acc.last_name);
+        if (accF === f && accL === l && (!m || !accM || accM === m)) {
+            return acc;
+        }
+    }
+    return null;
+}
+
+function syncCreateGuardDuplicateNameError() {
+    const firstEl = document.getElementById("newGuardFirstName");
+    const middleEl = document.getElementById("newGuardMiddleName");
+    const lastEl = document.getElementById("newGuardLastName");
+    const errEl = document.getElementById("newGuardDuplicateNameError");
+    if (!firstEl || !lastEl || !errEl) return "";
+
+    const firstName = firstEl.value.trim();
+    const middleName = middleEl?.value.trim() || "";
+    const lastName = lastEl.value.trim();
+    const match = findDuplicatePersonnelByName(firstName, middleName, lastName);
+
+    if (match) {
+        const dupName = personnelDisplayName(match) || `${firstName} ${lastName}`.trim();
+        const roleMap = { user: "Guard", inspector: "Inspector", admin: "Operations Head", it_admin: "IT Admin" };
+        const roleLabel = roleMap[match.role] || "Personnel";
+        const pid = match.personnelId || match.personnel_id || "";
+        const message = `Name already exists: "${dupName}" is already registered as ${roleLabel}${pid ? ` (${pid})` : ""}.`;
+        errEl.textContent = message;
+        errEl.hidden = false;
+        firstEl.classList.add("is-field-invalid");
+        firstEl.setAttribute("aria-invalid", "true");
+        lastEl.classList.add("is-field-invalid");
+        lastEl.setAttribute("aria-invalid", "true");
+        return message;
+    }
+
+    errEl.textContent = "";
+    errEl.hidden = true;
+    if (firstEl.value.trim()) {
+        firstEl.classList.remove("is-field-invalid");
+        firstEl.removeAttribute("aria-invalid");
+    }
+    if (lastEl.value.trim()) {
+        lastEl.classList.remove("is-field-invalid");
+        lastEl.removeAttribute("aria-invalid");
+    }
+    return "";
 }
 
 function updateCreateUserHint() {
@@ -3896,8 +3963,12 @@ function openPersonnelCreate() {
                 if (target.id === "newGuardUsername") {
                     const emailErr = validateEmail(val);
                     setCreateGuardInlineError("newGuardUsernameError", target, emailErr || "");
+                } else if (target.id === "newGuardFirstName" || target.id === "newGuardLastName") {
+                    syncCreateGuardDuplicateNameError();
                 }
             }
+        } else if (target.id === "newGuardMiddleName") {
+            syncCreateGuardDuplicateNameError();
         } else if (target.id === "newGuardMobileNumber") {
             const val = target.value.trim();
             const phoneErr = val && !/^09[0-9]{9}$/.test(val)
@@ -3921,11 +3992,19 @@ function openPersonnelCreate() {
             return;
         }
 
+        if (target.id === "newGuardMiddleName") {
+            syncCreateGuardDuplicateNameError();
+            return;
+        }
+
         if (!CREATE_GUARD_REQUIRED_IDS.includes(target.id)) return;
         const val = getCreateGuardFieldRawValue(target.id);
         if (val) {
             setCreateGuardRequiredState(target.id, false);
             syncCreateGuardLegendBanner();
+        }
+        if (target.id === "newGuardFirstName" || target.id === "newGuardLastName") {
+            syncCreateGuardDuplicateNameError();
         }
         if (target.id === "newGuardUsername") {
             const emailErrEl = document.getElementById("newGuardUsernameError");
@@ -4105,6 +4184,12 @@ async function createGuardAccount() {
     if (missingIds.length > 0) {
         errEl.innerText = "Please complete all required fields.";
         focusInvalidCreateField(firstInvalidId || missingIds[0]);
+        return;
+    }
+    const duplicateNameErr = syncCreateGuardDuplicateNameError();
+    if (duplicateNameErr) {
+        errEl.innerText = duplicateNameErr;
+        focusInvalidCreateField("newGuardFirstName");
         return;
     }
     if (usernameErr) {
