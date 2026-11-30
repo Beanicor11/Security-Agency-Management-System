@@ -168,6 +168,95 @@
     return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   }
 
+  const NOMINATIM_REVERSE_URL = 'https://nominatim.openstreetmap.org/reverse';
+  const reverseGeocodeCache = new Map();
+  const reverseGeocodeInFlight = new Map();
+  let reverseGeocodeQueue = Promise.resolve();
+  let nextReverseGeocodeAt = 0;
+
+  function formatReverseGeocodeAddress(data) {
+    if (!data || typeof data !== 'object') return null;
+    const address = data.address && typeof data.address === 'object' ? data.address : {};
+    const house = String(address.house_number || '').trim();
+    const road = String(
+      address.road || address.pedestrian || address.footway || address.residential ||
+      address.street || address.avenue || address.highway || address.path || address.track || ''
+    ).trim();
+    const street = [house, road].filter(Boolean).join(' ').trim();
+    const place = String(data.name || address.amenity || address.building || address.shop || address.office || '').trim();
+    const neighbourhood = String(address.neighbourhood || '').trim();
+    const barangay = String(
+      address.quarter || address.suburb || address.village ||
+      address.hamlet || address.city_district || ''
+    ).trim();
+    const city = String(
+      address.city || address.town || address.municipality ||
+      address.county || address.state_district || ''
+    ).trim();
+    const province = String(address.province || address.state || '').trim();
+
+    const parts = [];
+    const seen = new Set();
+    for (const part of [place, street, neighbourhood, barangay, city, province]) {
+      if (!part) continue;
+      const norm = part.toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      parts.push(part);
+    }
+
+    if (parts.length < 3 && typeof data.display_name === 'string' && data.display_name.trim()) {
+      const displayParts = data.display_name
+        .split(',')
+        .map(s => s.trim())
+        .filter(s => s && !/^philippines$/i.test(s) && !/^\d{4}$/.test(s));
+      if (displayParts.length > parts.length) {
+        return displayParts.join(', ');
+      }
+    }
+
+    return parts.length ? parts.join(', ') : null;
+  }
+
+  async function reverseGeocodeCoords(lat, lng) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
+    if (reverseGeocodeCache.has(key)) return reverseGeocodeCache.get(key);
+    if (reverseGeocodeInFlight.has(key)) return reverseGeocodeInFlight.get(key);
+
+    const req = (async () => {
+      const task = reverseGeocodeQueue.then(async () => {
+        if (typeof navigator !== 'undefined' && !navigator.webdriver) {
+          const waitMs = nextReverseGeocodeAt - Date.now();
+          if (waitMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, waitMs));
+          }
+          nextReverseGeocodeAt = Date.now() + 1050;
+        }
+        try {
+          const url = `${NOMINATIM_REVERSE_URL}?format=jsonv2&lat=${encodeURIComponent(lat.toFixed(6))}&lon=${encodeURIComponent(lng.toFixed(6))}&addressdetails=1&zoom=18&accept-language=en,fil`;
+          const res = await fetch(url, { headers: { Accept: 'application/json' } });
+          if (!res.ok) return null;
+          const data = await res.json();
+          const formatted = formatReverseGeocodeAddress(data);
+          reverseGeocodeCache.set(key, formatted);
+          return formatted;
+        } catch (_) {
+          return null;
+        }
+      });
+      reverseGeocodeQueue = task.catch(() => null);
+      try {
+        return await task;
+      } finally {
+        reverseGeocodeInFlight.delete(key);
+      }
+    })();
+
+    reverseGeocodeInFlight.set(key, req);
+    return req;
+  }
+
   function recordGuardHistoryPoint(row) {
     if (!row || !row.user_id || row.state === 'waiting') return;
     const lat = Number(row.latitude), lng = Number(row.longitude);
@@ -239,18 +328,25 @@
       return Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : null;
     }
 
-    function resolveExactSiteLocation(punch, locationId) {
-      if (!punch) return punch;
-      const rawCoords = validCoordPair(punch);
-      const isVerified = punch.within_geofence !== false;
-      if (!isVerified || !Array.isArray(siteLocations) || !siteLocations.length) return punch;
+    function resolveAssignedPost(punch, locationId) {
+      if (punch?.assigned_post && Number.isFinite(Number(punch.assigned_post.lat)) && Number.isFinite(Number(punch.assigned_post.lng))) {
+        return {
+          lat: Number(punch.assigned_post.lat),
+          lng: Number(punch.assigned_post.lng),
+          radius: Number(punch.assigned_post.radius) || 100,
+          label: punch.assigned_post.label || ''
+        };
+      }
+      if (!Array.isArray(siteLocations) || !siteLocations.length) return null;
 
-      const punchLabel = String(punch.location_label || '').trim().toLowerCase();
+      const guardProfile = assignedGuards.find(g => g && String(g.id) === uid);
+      const effectiveLocId = locationId || punch?.location_id || fallbackGuard?.assigned_location_id || guardProfile?.assigned_location_id || null;
+      const punchLabel = String(punch?.location_label || fallbackGuard?.location_label || '').trim().toLowerCase();
       const punchSiteName = punchLabel.split(' · ')[0].trim();
 
       let matchedSite = null;
-      if (locationId) {
-        matchedSite = siteLocations.find(s => s && String(s.id || '') === String(locationId));
+      if (effectiveLocId) {
+        matchedSite = siteLocations.find(s => s && String(s.id || '') === String(effectiveLocId));
       }
       if (!matchedSite && punchSiteName) {
         matchedSite = siteLocations.find(s => {
@@ -260,35 +356,62 @@
           return siteLabel === punchLabel || (siteName && siteName === punchSiteName);
         });
       }
-      if (!matchedSite && rawCoords) {
-        let bestDist = Infinity;
-        for (const s of siteLocations) {
-          if (!s || s.active === false) continue;
-          const sLat = Number(s.latitude ?? s.lat);
-          const sLng = Number(s.longitude ?? s.lng);
-          if (!Number.isFinite(sLat) || !Number.isFinite(sLng)) continue;
-          const radius = Number(s.radius ?? s.radius_meters) || 100;
-          const dist = haversineMeters(rawCoords[0], rawCoords[1], sLat, sLng);
-          if (dist <= radius && dist < bestDist) {
-            bestDist = dist;
-            matchedSite = s;
+      if (!matchedSite && Array.isArray(siteSchedules) && siteSchedules.length) {
+        const sched = siteSchedules.find(sc => sc && String(sc.user_id || '') === uid);
+        if (sched) {
+          if (sched.location_id) {
+            matchedSite = siteLocations.find(s => s && String(s.id || '') === String(sched.location_id));
+          }
+          if (!matchedSite && sched.location_label) {
+            const schedLabel = String(sched.location_label).trim().toLowerCase();
+            const schedSiteName = schedLabel.split(' · ')[0].trim();
+            matchedSite = siteLocations.find(s => {
+              if (!s) return false;
+              const siteLabel = String(s.label || s.name || '').trim().toLowerCase();
+              const siteName = siteLabel.split(' · ')[0].trim();
+              return siteLabel === schedLabel || (siteName && siteName === schedSiteName);
+            });
           }
         }
       }
+      if (!matchedSite) return null;
 
-      if (matchedSite) {
-        const sLat = Number(matchedSite.latitude ?? matchedSite.lat);
-        const sLng = Number(matchedSite.longitude ?? matchedSite.lng);
-        if (Number.isFinite(sLat) && Number.isFinite(sLng)) {
-          return {
-            ...punch,
-            latitude: sLat,
-            longitude: sLng,
-            location_label: matchedSite.label || punch.location_label
-          };
-        }
+      const sLat = Number(matchedSite.latitude ?? matchedSite.lat);
+      const sLng = Number(matchedSite.longitude ?? matchedSite.lng);
+      if (!Number.isFinite(sLat) || !Number.isFinite(sLng)) return null;
+      return {
+        lat: sLat,
+        lng: sLng,
+        radius: Number(matchedSite.radius ?? matchedSite.radius_meters) || 100,
+        label: matchedSite.label || matchedSite.name || ''
+      };
+    }
+
+    function resolveExactSiteLocation(punch, locationId) {
+      if (!punch) return punch;
+      const rawCoords = validCoordPair(punch);
+      const assignedPost = resolveAssignedPost(punch, locationId);
+      const isVerified = punch.within_geofence !== false;
+
+      if (rawCoords) {
+        return {
+          ...punch,
+          location_label: punch.location_label || assignedPost?.label || 'Assigned Post',
+          assigned_post: assignedPost
+        };
       }
-      return punch;
+
+      if (isVerified && assignedPost) {
+        return {
+          ...punch,
+          latitude: assignedPost.lat,
+          longitude: assignedPost.lng,
+          location_label: assignedPost.label || punch.location_label,
+          assigned_post: assignedPost
+        };
+      }
+
+      return assignedPost ? { ...punch, assigned_post: assignedPost } : punch;
     }
 
     let dbPoints = [];
@@ -508,8 +631,8 @@
           }
 
           sessions.push({
-            inPunch: inP,
-            outPunch: outP,
+            inPunch: inP ? resolveExactSiteLocation(inP, inP.location_id) : null,
+            outPunch: outP ? resolveExactSiteLocation(outP, outP.location_id) : null,
             durationLabel,
             status,
             statusLabel
@@ -531,22 +654,22 @@
         }
 
         sessions.push({
-          inPunch: {
+          inPunch: resolveExactSiteLocation({
             punched_at: startPt.captured_at,
-            punch_type: 'First Live Ping',
+            punch_type: '',
             latitude: startPt.latitude,
             longitude: startPt.longitude,
             location_label: startPt.location_label,
             within_geofence: null
-          },
-          outPunch: endPt ? {
+          }),
+          outPunch: endPt ? resolveExactSiteLocation({
             punched_at: endPt.captured_at,
-            punch_type: 'Last Live Ping',
+            punch_type: '',
             latitude: endPt.latitude,
             longitude: endPt.longitude,
             location_label: endPt.location_label,
             within_geofence: null
-          } : null,
+          }) : null,
           durationLabel,
           status: isToday ? 'active' : 'missing',
           statusLabel: isToday ? 'Active Shift (Live GPS Trail)' : 'Live GPS Trail (No Clock-Out Record)'
@@ -584,7 +707,7 @@
 
     function geofenceMeta(punch) {
       if (punch.within_geofence === null) {
-        return { text: 'Live GPS Ping', cls: 'geo-outside', badge: '📡 Live GPS Ping' };
+        return { text: '', cls: '', badge: '' };
       }
       if (punch.within_geofence !== false) {
         return { text: 'Verified Geofence', cls: 'geo-valid', badge: '✅ Verified Geofence' };
@@ -592,60 +715,10 @@
       return { text: 'Outside Geofence', cls: 'geo-outside', badge: '⚠️ Outside Geofence' };
     }
 
-    // Register Map Markers for Time In and Time Out punches
-    const allValidCoords = [];
-    dailyCards.forEach(day => {
-      const dateTitle = formatDateTitle(day.dateKey);
-      day.sessions.forEach(sess => {
-        const inCoords = validCoordPair(sess.inPunch);
-        if (inCoords) {
-          const [lat, lng] = inCoords;
-          const id = ++markerIdCounter;
-          sess.inPunch._markerId = id;
-          allValidCoords.push([lat, lng]);
-
-          if (map && window.L && historyLayer) {
-            const timeStr = formatTime(sess.inPunch.punched_at);
-            const locName = sess.inPunch.location_label || fallbackGuard?.location_label || 'Assigned Post';
-            const geofenceTxt = geofenceMeta(sess.inPunch).text;
-            const marker = L.circleMarker([lat, lng], {
-              radius: 10,
-              fillColor: '#16a34a',
-              color: '#ffffff',
-              weight: 2.5,
-              fillOpacity: 0.95
-            });
-            marker.bindPopup(`<strong>🟢 Time In · ${sess.inPunch.punch_type || 'Clock-In'}</strong><br><strong>Date:</strong> ${dateTitle}<br><strong>Time:</strong> ${timeStr}<br><strong>Location:</strong> ${locName}<br><strong>Status:</strong> ${geofenceTxt}`);
-            marker.addTo(historyLayer);
-            markerMap.set(id, marker);
-          }
-        }
-
-        const outCoords = validCoordPair(sess.outPunch);
-        if (outCoords) {
-          const [lat, lng] = outCoords;
-          const id = ++markerIdCounter;
-          sess.outPunch._markerId = id;
-          allValidCoords.push([lat, lng]);
-
-          if (map && window.L && historyLayer) {
-            const timeStr = formatTime(sess.outPunch.punched_at);
-            const locName = sess.outPunch.location_label || fallbackGuard?.location_label || 'Assigned Post';
-            const geofenceTxt = geofenceMeta(sess.outPunch).text;
-            const marker = L.circleMarker([lat, lng], {
-              radius: 7,
-              fillColor: '#dc2626',
-              color: '#ffffff',
-              weight: 2,
-              fillOpacity: 0.95
-            });
-            marker.bindPopup(`<strong>🔴 Time Out · ${sess.outPunch.punch_type || 'Clock-Out'}</strong><br><strong>Date:</strong> ${dateTitle}<br><strong>Time:</strong> ${timeStr}<br><strong>Location:</strong> ${locName}<br><strong>Status:</strong> ${geofenceTxt}`);
-            marker.addTo(historyLayer);
-            markerMap.set(id, marker);
-          }
-        }
-      });
-    });
+    // Clear any legacy history dots from the map (checkpoints are viewed via pan/zoom)
+    if (historyLayer && typeof historyLayer.clearLayers === 'function') {
+      historyLayer.clearLayers();
+    }
 
     // Fit map bounds to the most recent day's coordinates if available
     if (map && window.L && dailyCards.length > 0) {
@@ -800,96 +873,139 @@
           bodyEl.appendChild(sessDivider);
         }
 
-        // TIME IN ROW
-        const inRow = document.createElement('div');
-        inRow.className = `tracking-history-row ${!sess.inPunch ? 'row-missing' : ''}`;
-        if (sess.inPunch) {
+        function formatDistanceOffsetBadge(punch) {
+          const coords = validCoordPair(punch);
+          const post = punch?.assigned_post;
+          if (!coords || !post || !Number.isFinite(post.lat) || !Number.isFinite(post.lng)) return null;
+          const distMeters = Math.round(haversineMeters(coords[0], coords[1], post.lat, post.lng));
+          const radius = Number.isFinite(post.radius) && post.radius > 0 ? post.radius : 100;
+          if (distMeters <= radius) {
+            return { isOnSite: true, text: `On-Site • ${distMeters}m offset` };
+          }
+          const distText = distMeters >= 1000 ? `${(distMeters / 1000).toFixed(1)}km` : `${distMeters}m`;
+          return { isOnSite: false, text: `${distText} away from Assigned Post` };
+        }
+
+        function renderCheckpointRow(punch, isTimeIn) {
+          const row = document.createElement('div');
+          row.className = `tracking-history-row ${!punch ? 'row-missing' : ''}`;
+          if (!punch) {
+            const isCurrentToday = !isTimeIn && day.dateKey === todayDateStr;
+            const missingMsg = isTimeIn
+              ? 'No Clock-In record'
+              : (isCurrentToday ? 'Shift in progress (On duty)' : 'No Clock-Out recorded');
+            const info = document.createElement('div');
+            info.className = 'tracking-history-row-info';
+            const titleDiv = document.createElement('div');
+            titleDiv.className = 'tracking-history-time-title';
+            titleDiv.style.color = 'var(--ax-muted, #94a3b8)';
+            const iconSpan = document.createElement('span');
+            iconSpan.textContent = '⚪';
+            const labelStrong = document.createElement('strong');
+            labelStrong.textContent = isTimeIn ? 'Time In' : 'Time Out';
+            const noteSpan = document.createElement('span');
+            noteSpan.style.fontSize = '11.5px';
+            noteSpan.style.fontWeight = '600';
+            noteSpan.style.fontStyle = 'italic';
+            noteSpan.textContent = missingMsg;
+            titleDiv.append(iconSpan, ' ', labelStrong, ' ', noteSpan);
+            info.appendChild(titleDiv);
+            row.appendChild(info);
+            return row;
+          }
+
           const info = document.createElement('div');
           info.className = 'tracking-history-row-info';
+
           const titleDiv = document.createElement('div');
           titleDiv.className = 'tracking-history-time-title';
-          titleDiv.innerHTML = `<span>🟢</span> <strong>Time In (${sess.inPunch.punch_type || 'Clock-In'})</strong> <span class="tracking-history-time-badge">${formatTime(sess.inPunch.punched_at)}</span>`;
+          const dotSpan = document.createElement('span');
+          dotSpan.textContent = isTimeIn ? '🟢' : '🔴';
+          const titleStrong = document.createElement('strong');
+          const rawPunchType = String(punch.punch_type || '').trim();
+          const hidePunchType = !rawPunchType || /first live ping|last live ping/i.test(rawPunchType);
+          titleStrong.textContent = isTimeIn
+            ? (hidePunchType ? 'Time In' : `Time In (${rawPunchType})`)
+            : (hidePunchType ? 'Time Out' : `Time Out (${rawPunchType})`);
+          const timeBadge = document.createElement('span');
+          timeBadge.className = 'tracking-history-time-badge';
+          timeBadge.textContent = formatTime(punch.punched_at);
+          titleDiv.append(dotSpan, ' ', titleStrong, ' ', timeBadge);
 
           const metaDiv = document.createElement('div');
           metaDiv.className = 'tracking-history-meta';
-          const locName = sess.inPunch.location_label || fallbackGuard?.location_label || 'Assigned Post';
-          const geo = geofenceMeta(sess.inPunch);
-          const inCoords = validCoordPair(sess.inPunch);
-          const coordsTxt = inCoords ? `(${inCoords[0].toFixed(5)}, ${inCoords[1].toFixed(5)})` : '';
-          metaDiv.innerHTML = `<span>📍 ${locName}</span> <span class="tracking-history-geo-tag ${geo.cls}">${geo.badge}</span> ${coordsTxt ? `<span>${coordsTxt}</span>` : ''}`;
+          const locName = punch.location_label || fallbackGuard?.location_label || 'Assigned Post';
+          const locSpan = document.createElement('span');
+          locSpan.className = 'tracking-history-loc-name';
+          locSpan.textContent = `📍 ${locName}`;
+          metaDiv.appendChild(locSpan);
+
+          const offsetInfo = formatDistanceOffsetBadge(punch);
+          if (offsetInfo) {
+            const offsetBadge = document.createElement('span');
+            offsetBadge.className = `tracking-history-offset-badge ${offsetInfo.isOnSite ? 'is-onsite' : 'is-away'}`;
+            offsetBadge.textContent = offsetInfo.text;
+            metaDiv.appendChild(offsetBadge);
+          }
+
+          const geo = geofenceMeta(punch);
+          if (geo.badge) {
+            const geoSpan = document.createElement('span');
+            geoSpan.className = `tracking-history-geo-tag ${geo.cls}`;
+            geoSpan.textContent = geo.badge;
+            metaDiv.appendChild(geoSpan);
+          }
 
           info.append(titleDiv, metaDiv);
-          inRow.appendChild(info);
 
-          if (sess.inPunch._markerId && markerMap.has(sess.inPunch._markerId)) {
+          const coords = validCoordPair(punch);
+          if (coords) {
+            const addrDiv = document.createElement('div');
+            addrDiv.className = 'tracking-history-address-row';
+
+            const addrSpan = document.createElement('span');
+            addrSpan.className = 'tracking-history-address-text';
+            addrSpan.hidden = true;
+
+            const sepSpan = document.createElement('span');
+            sepSpan.className = 'tracking-history-address-sep';
+            sepSpan.textContent = '•';
+            sepSpan.hidden = true;
+
+            const coordsSpan = document.createElement('span');
+            coordsSpan.className = 'tracking-history-coords';
+            coordsSpan.textContent = `(${coords[0].toFixed(5)}, ${coords[1].toFixed(5)})`;
+
+            addrDiv.append(addrSpan, sepSpan, coordsSpan);
+            info.appendChild(addrDiv);
+
+            reverseGeocodeCoords(coords[0], coords[1]).then(formattedAddr => {
+              if (!formattedAddr || activeHistoryGuardId !== uid || !addrDiv.isConnected) return;
+              addrSpan.textContent = formattedAddr;
+              addrSpan.hidden = false;
+              sepSpan.hidden = false;
+            });
+          }
+
+          row.appendChild(info);
+
+          if (coords && map && window.L) {
             const pinBtn = document.createElement('button');
             pinBtn.type = 'button';
             pinBtn.className = 'tracking-focus-guard-btn';
             pinBtn.style.marginTop = '0';
             pinBtn.textContent = 'Pin on Map';
             pinBtn.onclick = () => {
-              if (map && window.L) {
-                map.setView([Number(sess.inPunch.latitude), Number(sess.inPunch.longitude)], 18);
-                markerMap.get(sess.inPunch._markerId).openPopup();
-              }
+              map.setView([coords[0], coords[1]], 18);
             };
-            inRow.appendChild(pinBtn);
+            row.appendChild(pinBtn);
           }
-        } else {
-          inRow.innerHTML = `
-            <div class="tracking-history-row-info">
-              <div class="tracking-history-time-title" style="color:var(--ax-muted, #94a3b8);">
-                <span>⚪</span> <strong>Time In</strong> <span style="font-size:11.5px; font-weight:600; font-style:italic;">No Clock-In record</span>
-              </div>
-            </div>`;
+
+          return row;
         }
-        bodyEl.appendChild(inRow);
 
-        // TIME OUT ROW
-        const outRow = document.createElement('div');
-        outRow.className = `tracking-history-row ${!sess.outPunch ? 'row-missing' : ''}`;
-        if (sess.outPunch) {
-          const info = document.createElement('div');
-          info.className = 'tracking-history-row-info';
-          const titleDiv = document.createElement('div');
-          titleDiv.className = 'tracking-history-time-title';
-          titleDiv.innerHTML = `<span>🔴</span> <strong>Time Out (${sess.outPunch.punch_type || 'Clock-Out'})</strong> <span class="tracking-history-time-badge">${formatTime(sess.outPunch.punched_at)}</span>`;
-
-          const metaDiv = document.createElement('div');
-          metaDiv.className = 'tracking-history-meta';
-          const locName = sess.outPunch.location_label || fallbackGuard?.location_label || 'Assigned Post';
-          const geo = geofenceMeta(sess.outPunch);
-          const outCoords = validCoordPair(sess.outPunch);
-          const coordsTxt = outCoords ? `(${outCoords[0].toFixed(5)}, ${outCoords[1].toFixed(5)})` : '';
-          metaDiv.innerHTML = `<span>📍 ${locName}</span> <span class="tracking-history-geo-tag ${geo.cls}">${geo.badge}</span> ${coordsTxt ? `<span>${coordsTxt}</span>` : ''}`;
-
-          info.append(titleDiv, metaDiv);
-          outRow.appendChild(info);
-
-          if (sess.outPunch._markerId && markerMap.has(sess.outPunch._markerId)) {
-            const pinBtn = document.createElement('button');
-            pinBtn.type = 'button';
-            pinBtn.className = 'tracking-focus-guard-btn';
-            pinBtn.style.marginTop = '0';
-            pinBtn.textContent = 'Pin on Map';
-            pinBtn.onclick = () => {
-              if (map && window.L) {
-                map.setView([Number(sess.outPunch.latitude), Number(sess.outPunch.longitude)], 18);
-                markerMap.get(sess.outPunch._markerId).openPopup();
-              }
-            };
-            outRow.appendChild(pinBtn);
-          }
-        } else {
-          const isCurrentToday = day.dateKey === todayDateStr;
-          outRow.innerHTML = `
-            <div class="tracking-history-row-info">
-              <div class="tracking-history-time-title" style="color:var(--ax-muted, #94a3b8);">
-                <span>⚪</span> <strong>Time Out</strong> <span style="font-size:11.5px; font-weight:600; font-style:italic;">${isCurrentToday ? 'Shift in progress (On duty)' : 'No Clock-Out recorded'}</span>
-              </div>
-            </div>`;
-        }
-        bodyEl.appendChild(outRow);
+        bodyEl.appendChild(renderCheckpointRow(sess.inPunch, true));
+        bodyEl.appendChild(renderCheckpointRow(sess.outPunch, false));
       });
 
       dayCard.appendChild(bodyEl);

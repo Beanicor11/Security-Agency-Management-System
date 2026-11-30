@@ -625,8 +625,233 @@ test('guard location history uses authoritative attendance_sessions Time In and 
   await expect(panel).not.toContainText('0.00000, 0.00000');
   const redMarkers=await page.evaluate(()=>window.markers.filter(m=>m.options?.fillColor==='#dc2626').length);
   const greenMarkers=await page.evaluate(()=>window.markers.filter(m=>m.options?.fillColor==='#16a34a').length);
-  expect(redMarkers).toBe(1);
-  expect(greenMarkers).toBe(2);
+  expect(redMarkers).toBe(0);
+  expect(greenMarkers).toBe(0);
+  await expect(panel).not.toContainText('First Live Ping');
+  await expect(panel).not.toContainText('Last Live Ping');
+});
+
+test('guard location history displays reverse-geocoded addresses with 5-decimal caching and Haversine distance offset badges',async({page})=>{
+  const guardUuid='22222222-2222-4222-8222-222222222222';
+  let nominatimCalls=0;
+  await page.route('https://nominatim.openstreetmap.org/reverse?**',async route=>{
+    nominatimCalls++;
+    const url=new URL(route.request().url());
+    const lat=Number(url.searchParams.get('lat'));
+    if(Math.abs(lat-10.74115)<0.0001){
+      return route.fulfill({json:{address:{road:'Burgos St.',suburb:'Brgy. Zone 4-A',city:'Talisay City'}}});
+    }
+    if(Math.abs(lat-10.75195)<0.0001){
+      return route.fulfill({json:{address:{suburb:'Brgy. Concepcion',city:'Talisay City'}}});
+    }
+    return route.fulfill({status:503,json:{error:'offline'}});
+  });
+
+  await page.clock.install({time:new Date('2026-11-09T14:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-11-09T14:00:01Z'));
+  await page.setContent(`
+    <p id="trackingStatus"></p><p id="guardCount"></p>
+    <input id="guardSearch"><button id="refreshTracking">Refresh</button><button id="fitGuards">Show all</button>
+    <div id="guardList"></div><div><div id="trackingMap"></div></div><p id="mapNotice"></p><p id="demoNotice" hidden></p>`);
+  await page.evaluate(uid=>{
+    window.SENTINEL_LIVE_TRACKING_ENABLED=true;
+    window.markers=[];window.circles=[];
+    const addTo=function(){return this;};
+    function shape(center,options){
+      return {center,options,addTo,getLatLng(){return {lat:this.center[0],lng:this.center[1]};},setLatLng(v){this.center=v;return this;},
+        setRadius(v){this.options.radius=v;return this;},setStyle(v){Object.assign(this.options,v);return this;},
+        bindPopup(c){this.popup=c;return this;},openPopup(){this.popupOpen=true;return this;}};
+    }
+    window.L={
+      map:()=>({setView(){return this;},fitBounds(){return this;}}),
+      tileLayer:()=>({addTo,on(){return this;}}),
+      layerGroup:()=>({addTo,clearLayers(){},removeLayer(){}}),
+      latLngBounds:(coords)=>({coords}),
+      divIcon:(o)=>({...o}),
+      marker:(c,o)=>{const m=shape(c,o);window.markers.push(m);return m;},
+      circleMarker:(c,o)=>{const m=shape(c,o);window.markers.push(m);return m;},
+      circle:(c,o)=>{const ci=shape(c,o);window.circles.push(ci);return ci;}
+    };
+    window.appSupabase={
+      supabaseUrl:'http://localhost:54321',
+      auth:{
+        getUser:async()=>({data:{user:{id:'viewer'}}}),
+        onAuthStateChange:()=>({data:{subscription:{unsubscribe(){}}}})
+      },
+      from:(table)=>({
+        select:()=>{
+          if(table==='locations'){
+            return Promise.resolve({data:[{
+              id:'loc-1',label:'MR. DIY',address:'Burgos St., Talisay City',
+              latitude:10.74115,longitude:122.96775,radius_meters:15,active:true
+            }]});
+          }
+          if(table==='profiles'){
+            return {
+              then:(resolve)=>resolve({data:[]}),
+              eq:()=>({single:async()=>({data:{role:'admin',active:true}})})
+            };
+          }
+          if(table==='schedules'){
+            return {order:()=>({limit:async()=>({data:[]})})};
+          }
+          return {
+            eq:()=>({
+              order:()=>({
+                limit:async()=>{
+                  if(table==='attendance_sessions'){
+                    return {data:[
+                      {
+                        id:'sess-onsite',user_id:uid,location_id:'loc-1',location_label:'MR. DIY',duty_date:'2026-11-09',
+                        clock_in_at:'2026-11-09T13:23:39Z',clock_in_latitude:10.741154,clock_in_longitude:122.967754,clock_in_location_status:'verified',
+                        clock_out_at:'2026-11-09T13:27:51Z',clock_out_latitude:10.741151,clock_out_longitude:122.967751,clock_out_location_status:'verified',
+                        status:'closed',force_attendance_requested:false
+                      },
+                      {
+                        id:'sess-away',user_id:uid,location_id:'loc-1',location_label:'MR. DIY',duty_date:'2026-11-08',
+                        clock_in_at:'2026-11-08T12:00:00Z',clock_in_latitude:10.75195,clock_in_longitude:122.96775,clock_in_location_status:'outside',
+                        clock_out_at:'2026-11-08T13:00:00Z',clock_out_latitude:10.74295,clock_out_longitude:122.96775,clock_out_location_status:'outside',
+                        status:'closed',force_attendance_requested:false
+                      }
+                    ]};
+                  }
+                  return {data:[]};
+                }
+              })
+            })
+          };
+        }
+      }),
+      rpc:(name)=>{
+        if(name==='live_guard_map_snapshot'){
+          const res=Promise.resolve({data:{
+            locations:[{
+              user_id:uid,guard_name:'Ej E. Cruz',location_label:'MR. DIY',
+              latitude:10.74115,longitude:122.96775,accuracy_meters:10,
+              captured_at:'2026-11-09T13:59:55Z',received_at:'2026-11-09T13:59:55Z',duty_end_at:'2026-11-09T20:00:00Z'
+            }],
+            server_now:'2026-11-09T14:00:01Z'
+          },error:null});
+          res.abortSignal=()=>res;
+          return res;
+        }
+        return Promise.resolve({data:null,error:null});
+      },
+      channel:()=>({on(){return this;},subscribe(){return this;}}),
+      removeChannel:async()=>{}
+    };
+  },guardUuid);
+  await page.addScriptTag({path:path.resolve(__dirname,'../js/live-tracking-model.js')});
+  await page.addScriptTag({path:path.resolve(__dirname,'../js/live-tracking.js')});
+  await expect(page.locator('.tracking-client-card')).toHaveCount(1);
+  await page.locator('.tracking-client-card').click();
+  await expect(page.locator('.tracking-guard')).toHaveCount(1);
+  await page.locator('.tracking-guard').click();
+  await page.evaluate(()=>{
+    const btn=window.markers[0].popup.querySelector('.tracking-focus-guard-btn');
+    btn.click();
+  });
+
+  const panel=page.locator('#guardHistoryPanel');
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('On-Site • 0m offset');
+  await expect(panel).toContainText('1.2km away from Assigned Post');
+  await expect(panel).toContainText('200m away from Assigned Post');
+  await expect(panel).toContainText('Burgos St., Brgy. Zone 4-A, Talisay City');
+  await expect(panel).toContainText('Brgy. Concepcion, Talisay City');
+  await expect(panel).toContainText('(10.74115, 122.96775)');
+  await expect(panel).toContainText('(10.74295, 122.96775)');
+  // Both 10.741154 and 10.741151 round to 10.74115 (5 decimals), so only 1 Nominatim call is made for that spot + 1 for 10.75195 + 1 for 10.74295 (failed) = 3 total
+  expect(nominatimCalls).toBe(3);
+  await expect(panel).not.toContainText('NaN');
+});
+
+test('guard location history omits distance badge when no assigned post coordinates exist',async({page})=>{
+  const guardUuid='33333333-3333-4333-8333-333333333333';
+  await page.route('https://nominatim.openstreetmap.org/reverse?**',route=>route.abort());
+  await page.clock.install({time:new Date('2026-11-09T14:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-11-09T14:00:01Z'));
+  await page.setContent(`
+    <p id="trackingStatus"></p><p id="guardCount"></p>
+    <input id="guardSearch"><button id="refreshTracking">Refresh</button><button id="fitGuards">Show all</button>
+    <div id="guardList"></div><div><div id="trackingMap"></div></div><p id="mapNotice"></p><p id="demoNotice" hidden></p>`);
+  await page.evaluate(uid=>{
+    window.SENTINEL_LIVE_TRACKING_ENABLED=true;
+    window.markers=[];window.circles=[];
+    const addTo=function(){return this;};
+    function shape(center,options){
+      return {center,options,addTo,getLatLng(){return {lat:this.center[0],lng:this.center[1]};},setLatLng(v){this.center=v;return this;},
+        setRadius(v){this.options.radius=v;return this;},setStyle(v){Object.assign(this.options,v);return this;},
+        bindPopup(c){this.popup=c;return this;},openPopup(){this.popupOpen=true;return this;}};
+    }
+    window.L={
+      map:()=>({setView(){return this;},fitBounds(){return this;}}),
+      tileLayer:()=>({addTo,on(){return this;}}),
+      layerGroup:()=>({addTo,clearLayers(){},removeLayer(){}}),
+      latLngBounds:(coords)=>({coords}),
+      divIcon:(o)=>({...o}),
+      marker:(c,o)=>{const m=shape(c,o);window.markers.push(m);return m;},
+      circleMarker:(c,o)=>{const m=shape(c,o);window.markers.push(m);return m;},
+      circle:(c,o)=>{const ci=shape(c,o);window.circles.push(ci);return ci;}
+    };
+    window.appSupabase={
+      supabaseUrl:'http://localhost:54321',
+      auth:{
+        getUser:async()=>({data:{user:{id:'viewer'}}}),
+        onAuthStateChange:()=>({data:{subscription:{unsubscribe(){}}}})
+      },
+      from:(table)=>({
+        select:()=>({
+          eq:()=>({
+            single:async()=>({data:{role:'admin',active:true}}),
+            order:()=>({
+              limit:async()=>{
+                if(table==='attendance_sessions'){
+                  return {data:[{
+                    id:'sess-nopost',user_id:uid,location_label:'Unmapped Post',duty_date:'2026-11-09',
+                    clock_in_at:'2026-11-09T13:23:39Z',clock_in_latitude:10.74115,clock_in_longitude:122.96775,clock_in_location_status:'verified',
+                    clock_out_at:null,status:'open',force_attendance_requested:false
+                  }]};
+                }
+                return {data:[]};
+              }
+            })
+          })
+        })
+      }),
+      rpc:(name)=>{
+        if(name==='live_guard_map_snapshot'){
+          const res=Promise.resolve({data:{
+            locations:[{
+              user_id:uid,guard_name:'Ej E. Cruz',location_label:'Unmapped Post',
+              latitude:10.74115,longitude:122.96775,accuracy_meters:10,
+              captured_at:'2026-11-09T13:59:55Z',received_at:'2026-11-09T13:59:55Z',duty_end_at:'2026-11-09T20:00:00Z'
+            }],
+            server_now:'2026-11-09T14:00:01Z'
+          },error:null});
+          res.abortSignal=()=>res;
+          return res;
+        }
+        return Promise.resolve({data:null,error:null});
+      },
+      channel:()=>({on(){return this;},subscribe(){return this;}}),
+      removeChannel:async()=>{}
+    };
+  },guardUuid);
+  await page.addScriptTag({path:path.resolve(__dirname,'../js/live-tracking-model.js')});
+  await page.addScriptTag({path:path.resolve(__dirname,'../js/live-tracking.js')});
+  await expect(page.locator('.tracking-guard')).toHaveCount(1);
+  await page.locator('.tracking-guard').click();
+  await page.evaluate(()=>{
+    const btn=window.markers[0].popup.querySelector('.tracking-focus-guard-btn');
+    btn.click();
+  });
+
+  const panel=page.locator('#guardHistoryPanel');
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('(10.74115, 122.96775)');
+  await expect(panel.locator('.tracking-history-offset-badge')).toHaveCount(0);
+  await expect(panel).not.toContainText('NaN');
 });
 
 

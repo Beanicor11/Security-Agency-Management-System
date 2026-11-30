@@ -318,6 +318,62 @@
 .tracking-history-geo-tag.geo-outside {
   color: #b91c1c;
 }
+.tracking-history-offset-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.tracking-history-offset-badge.is-onsite {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid rgba(22, 163, 74, 0.25);
+}
+.tracking-history-offset-badge.is-away {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.3);
+}
+.tracking-history-address-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  padding-left: 16px;
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+.tracking-history-address-text {
+  color: var(--ax-text, #334155);
+  font-weight: 600;
+}
+.tracking-history-address-sep,
+.tracking-history-coords {
+  color: var(--ax-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="dark"] .tracking-history-offset-badge.is-onsite {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.4);
+}
+[data-theme="dark"] .tracking-history-offset-badge.is-away {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+[data-theme="dark"] .tracking-history-address-text {
+  color: #e2e8f0;
+}
+[data-theme="dark"] .tracking-history-address-sep,
+[data-theme="dark"] .tracking-history-coords {
+  color: #94a3b8;
+}
 [data-theme="dark"] .tracking-history-date-card {
   background: #111827;
   border-color: #374151;
